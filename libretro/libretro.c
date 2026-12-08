@@ -130,11 +130,10 @@ bool alternate_mapping;
 static uint8_t* game_data = NULL;
 static uint32_t game_size = 0;
 
-static bool     emu_initialized     = false;
+static bool     plugins_connected   = false;
 static unsigned audio_buffer_size   = 2048;
 
 static unsigned retro_filtering      = 0;
-static bool     first_context_reset  = false;
 static bool     initializing         = true;
 static bool     load_game_successful = false;
 
@@ -439,10 +438,10 @@ load_fail:
 
 static void emu_step_initialize(void)
 {
-    if (emu_initialized)
+    if (plugins_connected)
         return;
 
-    emu_initialized = true;
+    plugins_connected = true;
 
     plugin_connect_all();
 }
@@ -510,18 +509,13 @@ static void reinit_gfx_plugin(void)
         }
         parallel_set_vulkan_interface(vulkan);
 
-        // On first context init, the ROM is not loaded yet, so defer initialization of the plugin.
-        // On context destroy/resets however, just initialize right away.
-        if (!first_context_reset)
+        /* RomOpen starts ParaLLEl-RDP; a live game needs it recreated on reset. */
+        if (g_EmulatorRunning)
             parallel_init();
     }
 #endif
 
-    if(first_context_reset)
-    {
-        first_context_reset = false;
-        emu_step_initialize();
-    }
+    emu_step_initialize();
 }
 
 const char* retro_get_system_directory(void)
@@ -682,17 +676,25 @@ unsigned retro_get_region (void)
     return ((ROM_PARAMS.systemtype == SYSTEM_PAL) ? RETRO_REGION_PAL : RETRO_REGION_NTSC);
 }
 
-void copy_file(char * ininame, char * fileName)
-{
-    const char* filename = ConfigGetSharedDataFilepath(fileName);
-    FILE *fp = fopen(filename, "w");
-    if (fp != NULL)    {
-        fputs(ininame, fp);
-        fclose(fp);
-    }
-}
+bool retro_allow_persistence;
 
-void retro_init(void)
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+#define SAVED_MEMORY_STORAGE RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_FRONTEND_BUFFER)
+#define SAVED_MEMORY_FLAGS (RETRO_SAVE_FLAG_HARDWARE_SHARED | RETRO_SAVE_FLAG_EXACT_SIZE)
+
+static bool get_save_frontend(struct retro_save_frontend_interface *frontend)
+{
+    *frontend = (struct retro_save_frontend_interface) {
+        .interface_version = RETRO_SAVE_INTERFACE_VERSION,
+        .storage_kinds = SAVED_MEMORY_STORAGE,
+        .item_flags = SAVED_MEMORY_FLAGS,
+    };
+    return environ_cb(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE, frontend)
+        && frontend->interface_version >= RETRO_SAVE_INTERFACE_VERSION;
+}
+#endif
+
+static void export_romdatabase(void)
 {
     char* sys_pathname;
     wchar_t w_pathname[PATH_SIZE];
@@ -705,11 +707,20 @@ void retro_init(void)
     mbstowcs(w_pathname, pathname, PATH_SIZE);
     if (!osal_path_existsW(w_pathname) || !osal_is_directory(w_pathname))
         osal_mkdirp(w_pathname);
-    copy_file(inifile, "mupen64plus.ini");
+    const char *filename = ConfigGetSharedDataFilepath("mupen64plus.ini");
+    FILE *fp = fopen(filename, "w");
+    if (fp != NULL) {
+        fputs(inifile, fp);
+        fclose(fp);
+    }
+}
 
+void retro_init(void)
+{
     struct retro_log_callback log;
     unsigned colorMode = RETRO_PIXEL_FORMAT_XRGB8888;
 
+    retro_allow_persistence = false;
     if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log))
         log_cb = log.log;
     else
@@ -722,13 +733,6 @@ void retro_init(void)
 
     environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &colorMode);
     environ_cb(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble);
-    if(!(current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer))
-    {
-        initializing = true;
-
-        retro_thread = co_active();
-        game_thread = co_create(65536 * sizeof(void*) * 16, (void (*)(void))EmuThreadFunction);
-    }
 
     m64p_error ret = CoreStartup(FRONTEND_API_VERSION, ".", ".", NULL, n64DebugCallback, 0, n64StateCallback);
     if(ret && log_cb)
@@ -737,19 +741,10 @@ void retro_init(void)
 
 void retro_deinit(void)
 {
-    // Prevent yield to game_thread on unsuccessful context request
-    if(load_game_successful)
-    {
-       if(!(current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer))
-       {
-           CoreDoCommand(M64CMD_STOP, 0, NULL);
-           co_switch(game_thread); /* Let the core thread finish */
-           CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
-       }
-    }
+    if (load_game_successful)
+        retro_unload_game();
 
     CoreShutdown();
-    deinit_audio_libretro();
 
     if (perf_cb.perf_log)
         perf_cb.perf_log();
@@ -1805,7 +1800,8 @@ static void format_saved_memory(void)
 }
 
 #ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
-static void register_saved_memory(unsigned legacy_memory, unsigned content_index)
+static void register_saved_memory(const struct retro_save_frontend_interface *frontend,
+        unsigned legacy_memory, unsigned content_index)
 {
     static const struct retro_save_segment segments[] = {
         { saved_memory.eeprom, sizeof(saved_memory.eeprom) },
@@ -1815,13 +1811,6 @@ static void register_saved_memory(unsigned legacy_memory, unsigned content_index
         { saved_memory.mempack + 3 * MEMPAK_SIZE, MEMPAK_SIZE },
         { saved_memory.sram, sizeof(saved_memory.sram) },
         { saved_memory.flashram, sizeof(saved_memory.flashram) },
-    };
-    const uint64_t storage = RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_FRONTEND_BUFFER);
-    const uint64_t flags = RETRO_SAVE_FLAG_HARDWARE_SHARED | RETRO_SAVE_FLAG_EXACT_SIZE;
-    struct retro_save_frontend_interface frontend = {
-        .interface_version = RETRO_SAVE_INTERFACE_VERSION,
-        .storage_kinds = storage,
-        .item_flags = flags,
     };
     struct retro_save_item item = {
         .id = "srm",
@@ -1850,12 +1839,10 @@ static void register_saved_memory(unsigned legacy_memory, unsigned content_index
     if (current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer)
         return;
 
-    if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE, &frontend)
-            || frontend.interface_version < RETRO_SAVE_INTERFACE_VERSION
-            || !(frontend.storage_kinds & storage))
+    if (!(frontend->storage_kinds & SAVED_MEMORY_STORAGE))
         return;
 
-    item.flags = frontend.item_flags & flags;
+    item.flags = frontend->item_flags & SAVED_MEMORY_FLAGS;
     /* The frontend handles legacy saving if SET is refused or the item is omitted. */
     environ_cb(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE, &saves);
 }
@@ -1863,6 +1850,9 @@ static void register_saved_memory(unsigned legacy_memory, unsigned content_index
 
 void context_reset(void)
 {
+    if (!load_game_successful)
+        return;
+
     if(current_rdp_type == RDP_PLUGIN_GLIDEN64)
     {
        log_cb(RETRO_LOG_DEBUG, CORE_NAME ": context_reset()\n");
@@ -1876,7 +1866,7 @@ void context_reset(void)
        // (e.g., during fullscreen toggle). This is needed because BufferedDrawer uses
        // persistent buffer mappings (GL_MAP_PERSISTENT_BIT) which become invalid when
        // the GL context is destroyed and recreated.
-       if (emu_initialized)
+       if (gln64IsRomOpen())
        {
           gln64DestroyGfxContext();
           gln64ReinitGfxContext();
@@ -1942,6 +1932,15 @@ static bool load_game(const struct retro_game_info *game,
 {
     char* gamePath;
     char* newPath;
+
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+    struct retro_save_frontend_interface frontend;
+    bool have_save_frontend = get_save_frontend(&frontend);
+
+    retro_allow_persistence = !have_save_frontend || frontend.instance == RETRO_SAVE_INSTANCE_PRIMARY;
+#else
+    retro_allow_persistence = true;
+#endif
 
     // Workaround for broken subsystem on static platforms
     // Note: game->path can be NULL if loading from a archive
@@ -2012,15 +2011,6 @@ static bool load_game(const struct retro_game_info *game,
 
     update_variables(true);
 
-    if(current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer)
-    {
-       initializing = true;
-       retro_thread = co_active();
-       game_thread = co_create(65536 * sizeof(void*) * 16, gln64_thr_gl_invoke_command_loop);
-    }
-
-    init_audio_libretro(audio_buffer_size);
-
     params.context_reset         = context_reset;
     params.context_destroy       = context_destroy;
     params.environ_cb            = environ_cb;
@@ -2042,21 +2032,34 @@ static bool load_game(const struct retro_game_info *game,
     }
 #endif
 
+    if (retro_allow_persistence)
+        export_romdatabase();
+    romdatabase_open();
+
     game_data = malloc(game->size);
     memcpy(game_data, game->data, game->size);
     game_size = game->size;
 
-    if (!emu_step_load_data())
+    if (!emu_step_load_data()) {
+        romdatabase_close();
         return false;
-
-    if(current_rdp_type == RDP_PLUGIN_GLIDEN64 || current_rdp_type == RDP_PLUGIN_PARALLEL)
-    {
-       first_context_reset = true;
     }
-    else
+
+    initializing = true;
+    retro_thread = co_active();
+    game_thread = co_create(65536 * sizeof(void*) * 16,
+            current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer
+            ? gln64_thr_gl_invoke_command_loop : (void (*)(void))EmuThreadFunction);
+    if (!game_thread) {
+        CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
+        romdatabase_close();
+        return false;
+    }
+    init_audio_libretro(audio_buffer_size);
+
+    /* Hardware plugins are connected on the first reset for this load. */
+    if (current_rdp_type != RDP_PLUGIN_GLIDEN64 && current_rdp_type != RDP_PLUGIN_PARALLEL)
     {
-       // Prevents later emu_step_initialize call
-       first_context_reset = false;
        emu_step_initialize();
        /* Additional check for vioverlay not set at start */
        update_variables(false);
@@ -2065,7 +2068,8 @@ static bool load_game(const struct retro_game_info *game,
     load_game_successful = true;
 
 #ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
-    register_saved_memory(legacy_memory, content_index);
+    if (have_save_frontend)
+        register_saved_memory(&frontend, legacy_memory, content_index);
 #else
     (void)legacy_memory;
     (void)content_index;
@@ -2081,33 +2085,43 @@ bool retro_load_game(const struct retro_game_info *game)
 
 void retro_unload_game(void)
 {
-    if(current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer)
-    {
-       environ_clear_thread_waits_cb(1, NULL);
+    /* Finish the old game's writers before another load can change the role. */
+    if (load_game_successful) {
+        bool threaded_gl = current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer;
+
+        load_game_successful = false;
+        if (threaded_gl && emuThreadRunning) {
+            if (environ_clear_thread_waits_cb)
+                environ_clear_thread_waits_cb(1, NULL);
+            CoreDoCommand(M64CMD_STOP, 0, NULL);
+
+            glsm_ctl(GLSM_CTL_STATE_BIND, NULL);
+            while (!threaded_gl_safe_shutdown)
+                co_switch(game_thread);
+            glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);
+
+            pthread_join(emuThread, NULL);
+            if (environ_clear_thread_waits_cb)
+                environ_clear_thread_waits_cb(0, NULL);
+        } else if (!threaded_gl && g_EmulatorRunning) {
+            CoreDoCommand(M64CMD_STOP, 0, NULL);
+            if (current_rdp_type == RDP_PLUGIN_GLIDEN64)
+                glsm_ctl(GLSM_CTL_STATE_BIND, NULL);
+            co_switch(game_thread);
+            if (current_rdp_type == RDP_PLUGIN_GLIDEN64)
+                glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);
+        }
+
+        CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
+        co_delete(game_thread);
+        game_thread = NULL;
+        deinit_audio_libretro();
     }
 
-    if(current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer)
-    {
-       CoreDoCommand(M64CMD_STOP, 0, NULL);
-
-       // Run one more frame to unlock it
-       glsm_ctl(GLSM_CTL_STATE_BIND, NULL);
-       while(!threaded_gl_safe_shutdown)
-       {
-          co_switch(game_thread);
-       }
-       glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);
-    
-       pthread_join(emuThread, NULL);
-
-       environ_clear_thread_waits_cb(0, NULL);
-
-       CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
-    }
-
+    romdatabase_close();
     cleanup_global_paths();
     
-    emu_initialized = false;
+    plugins_connected = false;
     context_setup_first_init = false;
 
     // Reset savestate job var

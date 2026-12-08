@@ -84,6 +84,7 @@ extern void gln64_thr_gl_invoke_command_loop();
 extern bool threaded_gl_safe_shutdown;
 
 // GLN64 context management (for libretro context_destroy/context_reset)
+extern bool gln64IsRomOpen(void);
 extern void gln64DestroyGfxContext(void);
 extern void gln64ReinitGfxContext(void);
 

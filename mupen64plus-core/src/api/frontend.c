@@ -85,8 +85,10 @@ EXPORT m64p_error CALL CoreStartup(int APIVersion, const char *ConfigPath, const
         return M64ERR_NO_MEMORY;
     }
 
-    /* The ROM database contains MD5 hashes, goodnames, and some game-specific parameters */
+#ifndef __LIBRETRO__
+    /* Libretro opens the database at content load, once it knows the instance role. */
     romdatabase_open();
+#endif
 
     workqueue_init();
 
