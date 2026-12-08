@@ -16,8 +16,16 @@
 
 extern retro_environment_t environ_cb;
 
+extern "C" bool gln64IsRomOpen()
+{
+	return api().isRomOpen();
+}
+
 extern "C" void retroChangeWindow()
 {
+	if (!gln64IsRomOpen())
+		return;
+
 	dwnd().setToggleFullscreen();
 	dwnd().changeWindow();
 }
